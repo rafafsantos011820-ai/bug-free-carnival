@@ -1,0 +1,97 @@
+name: Build NEXORA Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '**'
+
+permissions:
+  contents: read
+
+# Não usar concurrency/cancel-in-progress: isso pode cancelar uma execução
+# que ainda está aguardando um runner.
+jobs:
+  build-windows:
+    name: Extract, install and compile NEXORA
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Locate and extract NEXORA ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter 'NEXORA-projeto.zip' -File -Recurse | Select-Object -First 1
+          if (-not $zip) {
+            throw 'NEXORA-projeto.zip não foi encontrado. Coloque o ZIP na raiz do repositório.'
+          }
+          $extract = Join-Path $env:RUNNER_TEMP 'nexora-source'
+          if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+          New-Item -ItemType Directory -Path $extract | Out-Null
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $extract -Force
+          $package = Get-ChildItem -Path $extract -Filter 'package.json' -File -Recurse | Where-Object { $_.Directory.Name -eq 'nexora' } | Select-Object -First 1
+          if (-not $package) {
+            $package = Get-ChildItem -Path $extract -Filter 'package.json' -File -Recurse | Select-Object -First 1
+          }
+          if (-not $package) { throw 'package.json não encontrado dentro do ZIP.' }
+          $project = $package.Directory.FullName
+          if (-not (Test-Path (Join-Path $project 'src/electron.js'))) { throw 'Arquivo src/electron.js não encontrado.' }
+          if (-not (Test-Path (Join-Path $project 'src/server.js'))) { throw 'Arquivo src/server.js não encontrado.' }
+          if (-not (Test-Path (Join-Path $project 'public/index.html'))) { throw 'Arquivo public/index.html não encontrado.' }
+          "NEXORA_PROJECT=$project" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Projeto encontrado em: $project"
+          Get-Content (Join-Path $project 'package.json')
+
+      - name: Install project dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:NEXORA_PROJECT
+          npm install --no-audit --no-fund
+
+      - name: Validate Electron build configuration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:NEXORA_PROJECT
+          node -e "const p=require('./package.json'); if(!p.scripts || !p.scripts.dist) throw new Error('Script dist ausente'); if(!p.devDependencies || !p.devDependencies['electron-builder']) throw new Error('electron-builder ausente'); console.log('Configuração Electron Builder OK');"
+          npx electron-builder --version
+
+      - name: Build Windows installer and portable executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:NEXORA_PROJECT
+          npm run dist
+          if ($LASTEXITCODE -ne 0) { throw "electron-builder terminou com código $LASTEXITCODE" }
+
+      - name: Verify generated EXE files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = Join-Path $env:NEXORA_PROJECT 'release'
+          if (-not (Test-Path $release)) { throw 'Pasta release não foi criada.' }
+          $exes = Get-ChildItem -Path $release -Filter '*.exe' -File
+          if ($exes.Count -lt 1) { throw 'Nenhum arquivo EXE foi gerado.' }
+          Write-Host 'Executáveis gerados:'
+          $exes | ForEach-Object { Write-Host "$($_.Name) - $([math]::Round($_.Length / 1MB, 2)) MB" }
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NEXORA-Windows-EXE
+          path: ${{ runner.temp }}/nexora-source/**/release/*.exe
+          if-no-files-found: error
+          retention-days: 30
